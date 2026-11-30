@@ -157,13 +157,54 @@ function splitSectionBlocks(lines, sectionStart, sectionEnd) {
   return blocks;
 }
 
+function isSearchTokenChar(char) {
+  return /^[\p{L}\p{N}]$/u.test(char);
+}
+
+// A long line is still one citation line. Cut it inside the chunk budget on a
+// token boundary and start the next slice on that token so the word stays whole.
+// When this slice already begins inside a token that still fits, overlap back to
+// the token start. A token longer than the budget is cut on the budget.
+function splitLongLine(line) {
+  const pieces = [];
+  let offset = 0;
+  while (offset < line.length) {
+    const budgetEnd = Math.min(line.length, offset + MAX_CHUNK_CHARS);
+    if (budgetEnd >= line.length) {
+      if (line.slice(offset).trim()) pieces.push([offset, line.length]);
+      break;
+    }
+    let charEnd = budgetEnd;
+    let next = budgetEnd;
+    if (isSearchTokenChar(line[charEnd - 1]) && isSearchTokenChar(line[charEnd])) {
+      let tokenStart = charEnd;
+      while (tokenStart > 0 && isSearchTokenChar(line[tokenStart - 1])) tokenStart -= 1;
+      let tokenEnd = charEnd;
+      while (tokenEnd < line.length && isSearchTokenChar(line[tokenEnd])) tokenEnd += 1;
+      if (tokenEnd - tokenStart <= MAX_CHUNK_CHARS && tokenStart < offset) {
+        offset = tokenStart;
+        continue;
+      }
+      if (tokenStart > offset) {
+        let trimmed = tokenStart;
+        while (trimmed > offset && /\s/.test(line[trimmed - 1])) trimmed -= 1;
+        charEnd = trimmed > offset ? trimmed : tokenStart;
+        next = tokenStart;
+      }
+    }
+    if (charEnd <= offset || charEnd - offset > MAX_CHUNK_CHARS) charEnd = budgetEnd;
+    if (next <= offset) next = charEnd;
+    if (line.slice(offset, charEnd).trim()) pieces.push([offset, charEnd]);
+    if (next <= offset) break;
+    offset = next;
+  }
+  return pieces;
+}
+
 function pushSpan(spans, lines, start, end) {
-  // A line with no newline is still one span. Bound it by characters anyway.
   if (start === end && lines[start].length > MAX_CHUNK_CHARS) {
-    const line = lines[start];
-    for (let offset = 0; offset < line.length; offset += MAX_CHUNK_CHARS) {
-      const charEnd = Math.min(line.length, offset + MAX_CHUNK_CHARS);
-      if (line.slice(offset, charEnd).trim()) spans.push([start, end, offset, charEnd]);
+    for (const [charStart, charEnd] of splitLongLine(lines[start])) {
+      spans.push([start, end, charStart, charEnd]);
     }
     return;
   }
@@ -459,12 +500,37 @@ function boundExcerpt(rawExcerpt, status, maxChars, seedChunk, startLine, endLin
     : body;
 }
 
-function buildEvidenceWindow(doc, status, startLine, endLine, maxChars = Infinity, seedChunk = null) {
-  const rawExcerpt = doc.lines.slice(startLine - 1, endLine).join("\n");
+function rangesOverlap(aStart, aEnd, aCharStart, aCharEnd, bStart, bEnd, bCharStart, bCharEnd) {
+  if (aStart > bEnd || bStart > aEnd) return false;
+  if (aCharStart == null || aCharEnd == null || bCharStart == null || bCharEnd == null) return true;
+  if (aStart !== aEnd || bStart !== bEnd || aStart !== bStart) return true;
+  return aCharStart < bCharEnd && bCharStart < aCharEnd;
+}
+
+function expandedCharSpan(list, left, right) {
+  const first = list[left].chunk;
+  const last = list[right].chunk;
+  if (first.charStart == null || last.charEnd == null) return null;
+  if (first.startLine !== first.endLine || first.startLine !== last.startLine || first.endLine !== last.endLine) return null;
+  for (let index = left; index <= right; index += 1) {
+    const chunk = list[index].chunk;
+    if (chunk.charStart == null || chunk.charEnd == null) return null;
+    if (chunk.startLine !== first.startLine || chunk.endLine !== first.startLine) return null;
+  }
+  return [first.charStart, last.charEnd];
+}
+
+function buildEvidenceWindow(doc, status, startLine, endLine, maxChars = Infinity, seedChunk = null, charStart = null, charEnd = null) {
+  const singleLineFragment = charStart != null && charEnd != null && startLine === endLine;
+  const rawExcerpt = singleLineFragment
+    ? doc.lines[startLine - 1].slice(charStart, charEnd)
+    : doc.lines.slice(startLine - 1, endLine).join("\n");
   return {
     startLine,
     endLine,
-    excerpt: boundExcerpt(rawExcerpt, status, maxChars, seedChunk, startLine, endLine),
+    charStart: singleLineFragment ? charStart : null,
+    charEnd: singleLineFragment ? charEnd : null,
+    excerpt: boundExcerpt(rawExcerpt, status, maxChars, singleLineFragment ? null : seedChunk, startLine, endLine),
     url: citationFor(doc.source, startLine, endLine).url
   };
 }
@@ -485,14 +551,30 @@ function expandChunkWindow(seedItem, maxWindowChars, {
       ...seedItem,
       startLine: chunk.startLine,
       endLine: chunk.endLine,
+      charStart: chunk.charStart ?? null,
+      charEnd: chunk.charEnd ?? null,
       excerpt: boundExcerpt(excerptBody(chunk.excerpt), chunk.status, maxWindowChars, chunk, chunk.startLine, chunk.endLine),
       url: chunk.url,
       coveredRows: new Set([rowIndex])
     };
   }
 
-  const overlapsBlocked = (s, e) => blockedSpans.some(([bs, be]) => s <= be && bs <= e);
+  const overlapsBlocked = (l, r) => {
+    const chars = expandedCharSpan(list, l, r);
+    return blockedSpans.some((span) => rangesOverlap(
+      list[l].chunk.startLine,
+      list[r].chunk.endLine,
+      chars?.[0] ?? null,
+      chars?.[1] ?? null,
+      span[0],
+      span[1],
+      span.length > 3 ? span[2] : null,
+      span.length > 3 ? span[3] : null
+    ));
+  };
   const spanLen = (l, r) => {
+    const chars = expandedCharSpan(list, l, r);
+    if (chars) return chars[1] - chars[0];
     const s = list[l].chunk.startLine;
     const e = list[r].chunk.endLine;
     return doc.lines.slice(s - 1, e).join("\n").length;
@@ -505,10 +587,10 @@ function expandChunkWindow(seedItem, maxWindowChars, {
   for (;;) {
     const currentLen = spanLen(left, right);
     const canLeft = left > 0 &&
-      !overlapsBlocked(list[left - 1].chunk.startLine, list[right].chunk.endLine) &&
+      !overlapsBlocked(left - 1, right) &&
       spanLen(left - 1, right) <= maxWindowChars;
     const canRight = right + 1 < list.length &&
-      !overlapsBlocked(list[left].chunk.startLine, list[right + 1].chunk.endLine) &&
+      !overlapsBlocked(left, right + 1) &&
       spanLen(left, right + 1) <= maxWindowChars;
     if (!canLeft && !canRight) break;
 
@@ -549,11 +631,21 @@ function expandChunkWindow(seedItem, maxWindowChars, {
 
   const startLine = list[left].chunk.startLine;
   const endLine = list[right].chunk.endLine;
+  const chars = expandedCharSpan(list, left, right);
   const coveredRows = new Set();
   for (let idx = left; idx <= right; idx += 1) coveredRows.add(list[idx].rowIndex);
   return {
     ...seedItem,
-    ...buildEvidenceWindow(doc, chunk.status, startLine, endLine, maxWindowChars, left === right ? chunk : null),
+    ...buildEvidenceWindow(
+      doc,
+      chunk.status,
+      startLine,
+      endLine,
+      maxWindowChars,
+      left === right ? chunk : null,
+      chars?.[0] ?? null,
+      chars?.[1] ?? null
+    ),
     coveredRows
   };
 }
@@ -593,6 +685,8 @@ function coalesceAdjacentWindows(windows, docBySourceId, sourceChunks) {
       const merged = buildEvidenceWindow(doc, target.chunk.status, minStart, maxEnd);
       target.startLine = merged.startLine;
       target.endLine = merged.endLine;
+      target.charStart = merged.charStart;
+      target.charEnd = merged.charEnd;
       target.excerpt = merged.excerpt;
       target.url = merged.url;
       target.score = Math.max(target.score, win.score);
@@ -629,8 +723,16 @@ function selectDiverseChunks(candidates, limit, termRows, searchTerms, hybridAct
     const { chunk, rowIndex } = candidate;
     const overlapping = nonOverlapping.find((other) =>
       other.chunk.sourceId === chunk.sourceId &&
-      chunk.startLine <= other.chunk.endLine &&
-      other.chunk.startLine <= chunk.endLine
+      rangesOverlap(
+        chunk.startLine,
+        chunk.endLine,
+        chunk.charStart ?? null,
+        chunk.charEnd ?? null,
+        other.chunk.startLine,
+        other.chunk.endLine,
+        other.chunk.charStart ?? null,
+        other.chunk.charEnd ?? null
+      )
     );
     if (overlapping) {
       const candidateTerms = termsForRow(rowIndex);
@@ -664,11 +766,20 @@ function selectDiverseChunks(candidates, limit, termRows, searchTerms, hybridAct
   const termsBySource = new Map();
   const countBy = (predicate) => selected.filter(predicate).length;
 
+  const rememberSpan = (win) => {
+    const sid = win.chunk.sourceId;
+    if (!spansBySource.has(sid)) spansBySource.set(sid, []);
+    spansBySource.get(sid).push([
+      win.startLine,
+      win.endLine,
+      win.charStart ?? null,
+      win.charEnd ?? null
+    ]);
+  };
   const registerWindow = (win) => {
     const sid = win.chunk.sourceId;
     if (!sourceRankMap.has(sid)) sourceRankMap.set(sid, sourceRankMap.size);
-    if (!spansBySource.has(sid)) spansBySource.set(sid, []);
-    spansBySource.get(sid).push([win.startLine, win.endLine]);
+    rememberSpan(win);
     if (!termsBySource.has(sid)) termsBySource.set(sid, new Set());
     const tset = termsBySource.get(sid);
     for (const r of win.coveredRows) {
@@ -701,7 +812,16 @@ function selectDiverseChunks(candidates, limit, termRows, searchTerms, hybridAct
   const isAlreadyCovered = (item) => {
     const spans = spansBySource.get(item.chunk.sourceId);
     if (!spans) return false;
-    return spans.some(([s, e]) => item.chunk.startLine <= e && s <= item.chunk.endLine);
+    return spans.some((span) => rangesOverlap(
+      item.chunk.startLine,
+      item.chunk.endLine,
+      item.chunk.charStart ?? null,
+      item.chunk.charEnd ?? null,
+      span[0],
+      span[1],
+      span.length > 3 ? span[2] : null,
+      span.length > 3 ? span[3] : null
+    ));
   };
   const emdashCap = () => {
     const uncoveredNonEmdash = nonOverlapping.filter((item) =>
@@ -721,11 +841,7 @@ function selectDiverseChunks(candidates, limit, termRows, searchTerms, hybridAct
     selected.length = 0;
     selected.push(...coalescedNow);
     spansBySource.clear();
-    for (const win of selected) {
-      const sid = win.chunk.sourceId;
-      if (!spansBySource.has(sid)) spansBySource.set(sid, []);
-      spansBySource.get(sid).push([win.startLine, win.endLine]);
-    }
+    for (const win of selected) rememberSpan(win);
     if (selected.length >= limit) break;
 
     const emdashLimit = emdashCap();
@@ -737,7 +853,16 @@ function selectDiverseChunks(candidates, limit, termRows, searchTerms, hybridAct
       const { chunk } = item;
       const existingSpans = spansBySource.get(chunk.sourceId) ?? [];
       if (existingSpans.length >= 3) continue;
-      if (existingSpans.some(([s, e]) => chunk.startLine <= e && s <= chunk.endLine)) continue;
+      if (existingSpans.some((span) => rangesOverlap(
+        chunk.startLine,
+        chunk.endLine,
+        chunk.charStart ?? null,
+        chunk.charEnd ?? null,
+        span[0],
+        span[1],
+        span.length > 3 ? span[2] : null,
+        span.length > 3 ? span[3] : null
+      ))) continue;
       if (chunk.layer === "emdash" && countBy((s) => s.chunk.layer === "emdash") >= emdashLimit) continue;
 
       const sRank = sourceRankMap.get(chunk.sourceId);
@@ -810,7 +935,10 @@ export function rankEvidence(question, corpus, limit = 12, { queryVector, chunkV
 
   const vectorRank = new Map();
   let maxCosine = 0;
-  const resolvedVectors = chunkVectors ?? corpus.embeddings?.vectors ?? null;
+  const resolvedVectors = chunkVectors
+    ?? (corpus.embeddings?.vectors instanceof Map
+      ? (alignChunkVectors(corpus.embeddings.vectors, chunks) ?? corpus.embeddings.vectors)
+      : (corpus.embeddings?.vectors ?? null));
   if (queryVector && resolvedVectors) {
     const scoredVectors = [];
     for (let idx = 0; idx < chunks.length; idx += 1) {
@@ -902,7 +1030,8 @@ export async function retrieveEvidence(question, corpus, { limit = 12, embedTran
     throw Object.assign(new Error("corpus embeddings cache is missing; run corpus sync with embedding configuration"), { code: 3 });
   }
   const { chunks } = getOrBuildIndex(corpus);
-  if (corpus.embeddings.vectors.size !== chunks.length || chunks.some((chunk) => !corpus.embeddings.vectors.has(chunk.key))) {
+  const alignedVectors = alignChunkVectors(corpus.embeddings.vectors, chunks);
+  if (!alignedVectors) {
     throw Object.assign(new Error("corpus embeddings cache is out of date for current chunking; run corpus sync with embedding configuration"), { code: 3 });
   }
   const response = await embedTransport({ inputs: [question] });
@@ -918,8 +1047,39 @@ export async function retrieveEvidence(question, corpus, { limit = 12, embedTran
   }
   return rankEvidence(question, corpus, limit, {
     queryVector: Float64Array.from(response.vectors[0]),
-    chunkVectors: corpus.embeddings.vectors
+    chunkVectors: alignedVectors
   });
+}
+
+function legacyChunkKey(chunk) {
+  return `${chunk.sourceId}:${chunk.startLine}-${chunk.endLine}`;
+}
+
+// Older caches identify a line span without character-offset fragment fields.
+// Fan those rows out onto the current fragments instead of dropping the chunks.
+function alignChunkVectors(vectors, chunks) {
+  if (!(vectors instanceof Map) || vectors.size === 0 || !chunks.length) return null;
+  if (vectors.size === chunks.length && chunks.every((chunk) => vectors.has(chunk.key))) return vectors;
+  const aligned = new Map();
+  const used = new Set();
+  for (const chunk of chunks) {
+    if (vectors.has(chunk.key)) {
+      aligned.set(chunk.key, vectors.get(chunk.key));
+      used.add(chunk.key);
+      continue;
+    }
+    const legacyKey = legacyChunkKey(chunk);
+    if (chunk.charStart != null && legacyKey !== chunk.key && vectors.has(legacyKey)) {
+      aligned.set(chunk.key, vectors.get(legacyKey));
+      used.add(legacyKey);
+      continue;
+    }
+    return null;
+  }
+  for (const key of vectors.keys()) {
+    if (!used.has(key)) return null;
+  }
+  return aligned;
 }
 
 function insufficient(answer) {

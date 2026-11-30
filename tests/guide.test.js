@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { copyFile, mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises";
+import { copyFile, mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { spawn } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
@@ -1569,5 +1569,126 @@ test("provider HTTP errors close the response body before failing", async () => 
     await pending;
     const label = status === 502 ? "model" : "embedding";
     assert.deepEqual(events, ["cancel-start", "cancel-done", `rejected:${label} provider unavailable (HTTP ${status})`]);
+  }
+});
+
+test("long-line chunks keep a boundary word searchable", () => {
+  const line = `${"x ".repeat(749)}webhook`;
+  const doc = {
+    source: {
+      id: "payments-note",
+      repository: "dinkuskit/payments",
+      layer: "dinkuskit",
+      status: "active",
+      path: "docs/payments-note.md",
+      provenance: `https://github.com/dinkuskit/payments/blob/${"0".repeat(40)}/docs/payments-note.md`
+    },
+    lines: [line]
+  };
+  const chunks = chunkDocument(doc);
+  assert.ok(chunks.length > 1);
+  assert.ok(chunks.some((chunk) => chunk.searchText.includes("webhook")));
+  for (const chunk of chunks) {
+    assert.ok(chunk.excerpt.length <= 1500, `chunk excerpt length ${chunk.excerpt.length}`);
+    assert.ok(chunk.searchText.length <= 1500, `chunk search length ${chunk.searchText.length}`);
+  }
+  const ranked = rankEvidence("webhook", { corpusHash: "boundary-word", documents: [doc] });
+  assert.ok(ranked.some((item) => item.excerpt.includes("webhook")));
+  for (const item of ranked) {
+    assert.ok(item.excerpt.length <= 3600, `evidence excerpt length ${item.excerpt.length}`);
+    assert.equal(item.startLine, 1);
+    assert.equal(item.endLine, 1);
+  }
+});
+
+test("disjoint fragments of one long line both stay selectable", () => {
+  const line = `alpha ${"x ".repeat(4000)}bravo`;
+  const doc = {
+    source: {
+      id: "span-note",
+      repository: "dinkuskit/payments",
+      layer: "dinkuskit",
+      status: "active",
+      path: "docs/span-note.md",
+      provenance: `https://github.com/dinkuskit/payments/blob/${"0".repeat(40)}/docs/span-note.md`
+    },
+    lines: [line]
+  };
+  const chunks = chunkDocument(doc);
+  assert.ok(chunks.some((chunk) => chunk.searchText.includes("alpha")));
+  assert.ok(chunks.some((chunk) => chunk.searchText.includes("bravo")));
+  for (const chunk of chunks) {
+    assert.ok(chunk.excerpt.length <= 1500, `chunk excerpt length ${chunk.excerpt.length}`);
+  }
+  const ranked = rankEvidence("alpha bravo", { corpusHash: "disjoint-fragments", documents: [doc] }, 8);
+  const alphaHit = ranked.find((item) => item.excerpt.includes("alpha"));
+  const bravoHit = ranked.find((item) => item.excerpt.includes("bravo"));
+  assert.ok(alphaHit, "expected the alpha fragment");
+  assert.ok(bravoHit, "expected the bravo fragment");
+  assert.notEqual(alphaHit, bravoHit);
+  for (const item of ranked) {
+    assert.ok(item.excerpt.length <= 3600, `evidence excerpt length ${item.excerpt.length}`);
+    assert.equal(item.startLine, 1);
+    assert.equal(item.endLine, 1);
+  }
+});
+
+test("a persisted chunk cache without character offsets still answers", async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "dinkus-guide-legacy-index-"));
+  try {
+    const cachePath = path.join(directory, "index-cache.json");
+    const legacyCache = {
+      version: 1,
+      chunks: [
+        { key: "short-note:1-1", startLine: 1, endLine: 1, vector: [0, 1] },
+        { key: "long-note:1-1", startLine: 1, endLine: 1, vector: [1, 0] }
+      ]
+    };
+    await writeFile(cachePath, JSON.stringify(legacyCache));
+    const loaded = JSON.parse(await readFile(cachePath, "utf8"));
+    assert.equal(loaded.chunks.length, 2);
+    for (const row of loaded.chunks) {
+      assert.equal(Object.hasOwn(row, "charStart"), false);
+      assert.equal(Object.hasOwn(row, "charEnd"), false);
+    }
+    const commit = "0".repeat(40);
+    const sourceFor = (id) => ({
+      id,
+      repository: "dinkuskit/payments",
+      layer: "dinkuskit",
+      status: "active",
+      path: `docs/${id}.md`,
+      provenance: `https://github.com/dinkuskit/payments/blob/${commit}/docs/${id}.md`
+    });
+    const shortDoc = { source: sourceFor("short-note"), lines: ["Inventory tracks webhook delivery status."] };
+    const longDoc = { source: sourceFor("long-note"), lines: [`${"x ".repeat(749)}webhook`] };
+    const longChunks = chunkDocument(longDoc);
+    assert.ok(longChunks.length > 1);
+    for (const chunk of longChunks) {
+      assert.ok(chunk.excerpt.length <= 1500, `chunk excerpt length ${chunk.excerpt.length}`);
+    }
+    const corpus = {
+      corpusHash: "legacy-offset-free",
+      documents: [shortDoc, longDoc],
+      embeddings: {
+        corpusHash: "legacy-offset-free",
+        modelIdentity: "legacy-embed",
+        dimensions: 2,
+        vectors: new Map(loaded.chunks.map((row) => [row.key, Float64Array.from(row.vector)]))
+      }
+    };
+    const ranked = rankEvidence("webhook", corpus);
+    assert.ok(ranked.some((item) => item.sourceId === "short-note" && item.excerpt.includes("webhook")));
+    assert.ok(ranked.some((item) => item.sourceId === "long-note" && item.excerpt.includes("webhook")));
+    const retrieved = await retrieveEvidence("webhook", corpus, {
+      embedTransport: async () => ({ model: "legacy-embed", vectors: [[1, 0]] })
+    });
+    assert.ok(retrieved.some((item) => item.sourceId === "short-note" && item.excerpt.includes("webhook")));
+    assert.ok(retrieved.some((item) => item.sourceId === "long-note" && item.excerpt.includes("webhook")));
+    for (const item of retrieved) {
+      assert.ok(item.excerpt.length <= 3600, `evidence excerpt length ${item.excerpt.length}`);
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true });
   }
 });
