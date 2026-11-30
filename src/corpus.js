@@ -179,12 +179,12 @@ async function loadVerifiedEmbeddings(corpus, chunkCorpusImpl) {
     }
     vectors.set(entry.key, Float64Array.from(entry.vector));
   }
-  const resolveChunker = chunkCorpusImpl ?? (await import("./guide.js")).chunkCorpus;
+  const guide = await import("./guide.js");
+  const resolveChunker = chunkCorpusImpl ?? guide.chunkCorpus;
   const expectedChunks = resolveChunker(corpus);
   const expectedChunkSetHash = chunkSetIdentity(expectedChunks);
-  if (vectors.size !== expectedChunks.length ||
-      expectedChunks.some((chunk) => !vectors.has(chunk.key)) ||
-      (parsed.chunkSetHash && parsed.chunkSetHash !== expectedChunkSetHash)) {
+  const accepted = acceptEmbeddingVectors(parsed, vectors, expectedChunks, expectedChunkSetHash, guide, chunkCorpusImpl, corpus);
+  if (!accepted) {
     throw Object.assign(
       new Error("corpus embeddings cache is out of date for current chunking; run corpus sync with embedding configuration"),
       { code: 3 }
@@ -192,12 +192,40 @@ async function loadVerifiedEmbeddings(corpus, chunkCorpusImpl) {
   }
   return {
     corpusHash: parsed.corpusHash,
-    chunkSetHash: parsed.chunkSetHash ?? expectedChunkSetHash,
+    chunkSetHash: accepted.chunkSetHash,
     requestedModel: typeof parsed.requestedModel === "string" ? parsed.requestedModel : null,
     modelIdentity: parsed.modelIdentity.trim(),
     dimensions: parsed.dimensions,
-    vectors
+    vectors: accepted.vectors
   };
+}
+
+function cacheCoversChunks(vectors, chunks) {
+  if (!(vectors instanceof Map) || vectors.size !== chunks.length || chunks.length === 0) return false;
+  const seen = new Set();
+  for (const chunk of chunks) {
+    if (!vectors.has(chunk.key) || seen.has(chunk.key)) return false;
+    seen.add(chunk.key);
+  }
+  return seen.size === vectors.size;
+}
+
+// Current keys win. A cache from before long-line splits is accepted only when
+// both its keys and chunkSetHash match that pre-split chunking of this corpus.
+// Each stored line vector is then reused for the fragments of the same line.
+// A wrong hash, a foreign key, or a partial key set stays rejected.
+function acceptEmbeddingVectors(parsed, vectors, expectedChunks, expectedChunkSetHash, guide, chunkCorpusImpl, corpus) {
+  if (cacheCoversChunks(vectors, expectedChunks) &&
+      (!parsed.chunkSetHash || parsed.chunkSetHash === expectedChunkSetHash)) {
+    return { chunkSetHash: parsed.chunkSetHash ?? expectedChunkSetHash, vectors };
+  }
+  const canonicalChunker = !chunkCorpusImpl || chunkCorpusImpl === guide.chunkCorpus;
+  if (!canonicalChunker || !parsed.chunkSetHash || cacheCoversChunks(vectors, expectedChunks)) return null;
+  const legacyChunks = guide.legacyChunkCorpus(corpus);
+  if (!cacheCoversChunks(vectors, legacyChunks) || chunkSetIdentity(legacyChunks) !== parsed.chunkSetHash) return null;
+  const aligned = guide.alignChunkVectors(vectors, expectedChunks);
+  if (!cacheCoversChunks(aligned, expectedChunks)) return null;
+  return { chunkSetHash: parsed.chunkSetHash, vectors: aligned };
 }
 
 export async function syncCorpusEmbeddings(corpus, { embedTransport, chunkCorpusImpl, batchSize = 16, maxEmbeddingsBytes = MAX_EMBEDDINGS_BYTES } = {}) {

@@ -201,8 +201,8 @@ function splitLongLine(line) {
   return pieces;
 }
 
-function pushSpan(spans, lines, start, end) {
-  if (start === end && lines[start].length > MAX_CHUNK_CHARS) {
+function pushSpan(spans, lines, start, end, splitLongLines) {
+  if (splitLongLines && start === end && lines[start].length > MAX_CHUNK_CHARS) {
     for (const [charStart, charEnd] of splitLongLine(lines[start])) {
       spans.push([start, end, charStart, charEnd]);
     }
@@ -211,7 +211,7 @@ function pushSpan(spans, lines, start, end) {
   spans.push([start, end]);
 }
 
-function sliceLineRange(lines, startIdx, endIdx) {
+function sliceLineRange(lines, startIdx, endIdx, splitLongLines) {
   let s = startIdx;
   let e = endIdx;
   while (s < e && !lines[s].trim()) s += 1;
@@ -224,7 +224,7 @@ function sliceLineRange(lines, startIdx, endIdx) {
     if (idx > curStart && curLen + lineLen > MAX_CHUNK_CHARS) {
       let flushEnd = idx - 1;
       while (flushEnd > curStart && !lines[flushEnd].trim()) flushEnd -= 1;
-      pushSpan(spans, lines, curStart, flushEnd);
+      pushSpan(spans, lines, curStart, flushEnd, splitLongLines);
       curStart = idx;
       while (curStart < e && !lines[curStart].trim()) curStart += 1;
       idx = curStart;
@@ -236,12 +236,13 @@ function sliceLineRange(lines, startIdx, endIdx) {
   if (curStart <= e) {
     let flushEnd = e;
     while (flushEnd > curStart && !lines[flushEnd].trim()) flushEnd -= 1;
-    pushSpan(spans, lines, curStart, flushEnd);
+    pushSpan(spans, lines, curStart, flushEnd, splitLongLines);
   }
   return spans;
 }
 
-export function chunkDocument(doc) {
+export function chunkDocument(doc, options) {
+  const splitLongLines = options?.splitLongLines !== false;
   const { source, lines } = doc;
   if (!lines.length) return [];
   const status = source.status === "retired" ? "retired" : "active";
@@ -336,12 +337,12 @@ export function chunkDocument(doc) {
       if (isHeadingOnly(groupStart, groupEnd) || candidateLen <= MAX_CHUNK_CHARS) {
         groupEnd = blocks[b].end;
       } else {
-        rawSpans.push(...sliceLineRange(lines, groupStart, groupEnd));
+        rawSpans.push(...sliceLineRange(lines, groupStart, groupEnd, splitLongLines));
         groupStart = blocks[b].start;
         groupEnd = blocks[b].end;
       }
     }
-    rawSpans.push(...sliceLineRange(lines, groupStart, groupEnd));
+    rawSpans.push(...sliceLineRange(lines, groupStart, groupEnd, splitLongLines));
 
     const headingText = [section.breadcrumb.join(" > "), frontmatterMeta].filter(Boolean).join(" — ");
     for (const span of rawSpans) {
@@ -390,6 +391,13 @@ export function chunkDocument(doc) {
 
 export function chunkCorpus(corpus) {
   return corpus.documents.flatMap((doc) => chunkDocument(doc));
+}
+
+// Pre-split chunking: one vector key per line span, including a long line that
+// now becomes several character-offset fragments. Used only to recognize an
+// embeddings cache written before that split.
+export function legacyChunkCorpus(corpus) {
+  return corpus.documents.flatMap((doc) => chunkDocument(doc, { splitLongLines: false }));
 }
 
 const indexCache = new WeakMap();
@@ -1057,7 +1065,7 @@ function legacyChunkKey(chunk) {
 
 // Older caches identify a line span without character-offset fragment fields.
 // Fan those rows out onto the current fragments instead of dropping the chunks.
-function alignChunkVectors(vectors, chunks) {
+export function alignChunkVectors(vectors, chunks) {
   if (!(vectors instanceof Map) || vectors.size === 0 || !chunks.length) return null;
   if (vectors.size === chunks.length && chunks.every((chunk) => vectors.has(chunk.key))) return vectors;
   const aligned = new Map();
