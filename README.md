@@ -13,6 +13,9 @@ An optional [authenticated loopback ask service](docs/ask-service.md) supports
 the website pilot using the same validated Guide CLI, without exposing corpus
 commands or raw model tokens. Deployment and public activation remain separate.
 
+Moving an existing shop? The [storefront migration checklist](docs/storefront-migration.md)
+covers a `shop.` subdomain, SEO cutover and Authorize.net sandbox testing.
+
 ## Quickstart
 
 Requires Node 24.
