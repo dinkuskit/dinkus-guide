@@ -61,5 +61,5 @@ No package publication, service deployment, new credentials/account permissions,
 paid model calls, destructive cleanup, or production changes follow from a code
 assignment. Existing local test and review authority remains usable.
 
-Follow REPO_HYGIENE.md. The coordinator owns final source/PR review and handoff;
+The coordinator owns final source/PR review and handoff;
 implementation and independent proof use named worker lanes.
