@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { copyFile, mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises";
+import { copyFile, mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { spawn } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
@@ -185,7 +185,7 @@ test("forged model citations are rejected", async () => {
     answerQuestion("setup", corpus, {
       mode: "model",
       transport: async () => ({ model: "nemotron-3.5-super-vl", text: JSON.stringify({
-        status: "answered", answer: "claim", citationIds: ["E999"]
+        status: "answered", answer: "Claim is forged.", citationIds: ["E999"]
       }) })
     }),
     /invalid citation IDs/
@@ -197,7 +197,7 @@ test("legacy model citation objects and invalid IDs are rejected", async () => {
     answerQuestion("setup", corpus, {
       mode: "model",
       transport: async () => ({ text: JSON.stringify({
-        status: "answered", answer: "claim", citationIds: [{ sourceId: "safe", startLine: 1, endLine: 1 }]
+        status: "answered", answer: "Claim is forged.", citationIds: [{ sourceId: "safe", startLine: 1, endLine: 1 }]
       }) })
     }),
     /invalid citation IDs/
@@ -1379,5 +1379,316 @@ test("factual DinkusGuide persistence questions, courtesy text, named addressees
   ]) {
     const ungrounded = await answerQuestion(unsupportedIntegrationQuery, tenDocCorpus);
     assert.equal(ungrounded.status, "insufficient_evidence", unsupportedIntegrationQuery);
+  }
+});
+
+test("merged windows count every indexed row they include", () => {
+  const commit = "0123456789012345678901234567890123456789";
+  const doc = (id, repo, layer, lines) => ({
+    source: {
+      id, repository: repo, layer, status: "active", path: `docs/${id}.md`,
+      provenance: `https://github.com/${repo}/blob/${commit}/docs/${id}.md`
+    },
+    lines
+  });
+  const spec = doc("spec", "dinkuskit/payments", "dinkuskit", [
+    `alpha bravo ${"a".repeat(520)}`,
+    `echo foxtrot golf hotel india ${"g".repeat(3080)}`,
+    `charlie delta ${"c".repeat(520)}`
+  ]);
+  const documents = [spec];
+  const repos = ["dinkuskit/commerce", "dinkuskit/ship", "dinkuskit/inventory", "dinkuskit/template-store", "dinkuskit/checkout"];
+  for (let i = 1; i <= 5; i += 1) {
+    documents.push(doc(`boost-${i}`, repos[i - 1], "dinkuskit", ["alpha bravo charlie delta"]));
+  }
+  for (let i = 1; i <= 3; i += 1) {
+    documents.push(doc(`clean-${i}`, "emdash-cms/emdash", "emdash", ["alpha bravo"]));
+  }
+  for (let i = 1; i <= 20; i += 1) {
+    documents.push(doc(`junk-${i}`, "emdash-cms/emdash", "emdash", [
+      `echo foxtrot golf hotel india ${"junkword".repeat(30)}`
+    ]));
+  }
+  const ranked = rankEvidence(
+    "How does alpha bravo relate to charlie delta echo foxtrot golf hotel india?",
+    { corpusHash: "merged-row-coverage", documents },
+    8
+  );
+  const merged = ranked.find((item) => item.sourceId === "spec");
+  assert.ok(merged, "expected the merged spec window to stay grounded");
+  assert.equal(merged.startLine, 1);
+  assert.equal(merged.endLine, 3);
+  assert.match(merged.excerpt, /echo foxtrot golf hotel india/);
+});
+
+test("coalesced windows give unused layer slots back", () => {
+  const commit = "0123456789012345678901234567890123456789";
+  const doc = (id, repo, layer, lines) => ({
+    source: {
+      id, repository: repo, layer, status: "active", path: `docs/${id}.md`,
+      provenance: `https://github.com/${repo}/blob/${commit}/docs/${id}.md`
+    },
+    lines
+  });
+  const filler = (count, text) => Array.from({ length: count }, (_, index) => `${text} filler paragraph ${index}.`);
+  const bridge = `${"zzzzordinary bridge paragraph ".repeat(12)}`.trim();
+  const specLines = [
+    "# Spec",
+    "## Left",
+    ...filler(14, "alpha connect preview"),
+    "## Bridge",
+    bridge,
+    "## Right",
+    ...filler(14, "webhook confirm delivery")
+  ];
+  const documents = [
+    doc("spec", "dinkuskit/payments", "dinkuskit", specLines),
+    doc("spec2", "dinkuskit/commerce", "dinkuskit", specLines)
+  ];
+  for (let i = 1; i <= 8; i += 1) {
+    documents.push(doc(`em-${i}`, `emdash-cms/plugin-${i}`, "emdash", [
+      "# Plugin",
+      "alpha connect preview webhook confirm delivery plugin note."
+    ]));
+  }
+  const ranked = rankEvidence(
+    "How does alpha connect preview use webhook confirm delivery?",
+    { corpusHash: "reclaimed-quota", documents },
+    8
+  );
+  assert.equal(ranked.length, 8);
+  assert.equal(ranked.filter((item) => item.layer === "emdash").length, 6);
+});
+
+test("one long line stays inside chunk and evidence bounds", () => {
+  const line = `alpha connect preview ${"n".repeat(8000)}`;
+  const longDoc = {
+    source: {
+      id: "long-line",
+      repository: "dinkuskit/payments",
+      layer: "dinkuskit",
+      status: "active",
+      path: "docs/long.md",
+      provenance: `https://github.com/dinkuskit/payments/blob/${"0".repeat(40)}/docs/long.md`
+    },
+    lines: [line]
+  };
+  const chunks = chunkDocument(longDoc);
+  assert.ok(chunks.length > 1);
+  for (const chunk of chunks) {
+    assert.ok(chunk.excerpt.length <= 1500, `chunk excerpt length ${chunk.excerpt.length}`);
+    assert.equal(chunk.startLine, 1);
+    assert.equal(chunk.endLine, 1);
+  }
+  const ranked = rankEvidence("How does alpha connect preview work?", {
+    corpusHash: "long-line",
+    documents: [longDoc]
+  }, 4);
+  assert.ok(ranked.length >= 1);
+  for (const item of ranked) {
+    assert.ok(item.excerpt.length <= 3600, `evidence excerpt length ${item.excerpt.length}`);
+    assert.equal(item.startLine, 1);
+    assert.equal(item.endLine, 1);
+  }
+});
+
+test("schema fallback keeps the answer string constraint", async () => {
+  const transportFor = (answer) => createOpenAICompatibleTransport({
+    baseUrl: "http://127.0.0.1:8788",
+    model: "nemotron-3.5-super-vl",
+    apiKey: "local",
+    fetchImpl: async (_url, init) => {
+      const parsedBody = JSON.parse(init.body);
+      if (parsedBody.response_format) {
+        return new Response(JSON.stringify({ error: "response_format json_schema is not supported by mock" }), { status: 400 });
+      }
+      return new Response(JSON.stringify({
+        model: "nemotron-3.5-super-vl",
+        choices: [{ message: { content: JSON.stringify({
+          status: "answered",
+          answer,
+          citationIds: ["E1"]
+        }) } }]
+      }));
+    }
+  });
+  await assert.rejects(
+    answerQuestion("setup", corpus, { mode: "model", transport: transportFor('Use the "unconstrained" fallback.') }),
+    /invalid answer shape/
+  );
+  const accepted = await answerQuestion("setup", corpus, {
+    mode: "model",
+    transport: transportFor("Use the public setup command.")
+  });
+  assert.equal(accepted.status, "answered");
+  assert.equal(accepted.answer, "Use the public setup command.");
+});
+
+test("provider HTTP errors close the response body before failing", async () => {
+  const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const cases = [
+    {
+      status: 502,
+      create: (body) => createOpenAICompatibleTransport({
+        baseUrl: "https://provider.invalid",
+        model: "nemotron-3.5-super-vl",
+        apiKey: "secret",
+        fetchImpl: async () => ({ ok: false, status: 502, body })
+      })
+    },
+    {
+      status: 500,
+      create: (body) => createOpenAICompatibleEmbedTransport({
+        baseUrl: "https://embed.example.invalid",
+        model: "qwen3-embedding",
+        apiKey: "secret",
+        fetchImpl: async () => ({ ok: false, status: 500, body })
+      })
+    }
+  ];
+  for (const { status, create } of cases) {
+    const events = [];
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    const body = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode("hidden provider body"));
+      },
+      cancel() {
+        events.push("cancel-start");
+        return gate.then(() => { events.push("cancel-done"); });
+      }
+    });
+    const pending = create(body)(status === 502 ? { prompt: "x" } : { inputs: ["x"] }).then(
+      () => { events.push("resolved"); },
+      (error) => { events.push(`rejected:${error.message}`); }
+    );
+    for (let i = 0; i < 40 && !events.includes("cancel-start"); i += 1) await wait(5);
+    assert.deepEqual(events, ["cancel-start"]);
+    release();
+    await pending;
+    const label = status === 502 ? "model" : "embedding";
+    assert.deepEqual(events, ["cancel-start", "cancel-done", `rejected:${label} provider unavailable (HTTP ${status})`]);
+  }
+});
+
+test("long-line chunks keep a boundary word searchable", () => {
+  const line = `${"x ".repeat(749)}webhook`;
+  const doc = {
+    source: {
+      id: "payments-note",
+      repository: "dinkuskit/payments",
+      layer: "dinkuskit",
+      status: "active",
+      path: "docs/payments-note.md",
+      provenance: `https://github.com/dinkuskit/payments/blob/${"0".repeat(40)}/docs/payments-note.md`
+    },
+    lines: [line]
+  };
+  const chunks = chunkDocument(doc);
+  assert.ok(chunks.length > 1);
+  assert.ok(chunks.some((chunk) => chunk.searchText.includes("webhook")));
+  for (const chunk of chunks) {
+    assert.ok(chunk.excerpt.length <= 1500, `chunk excerpt length ${chunk.excerpt.length}`);
+    assert.ok(chunk.searchText.length <= 1500, `chunk search length ${chunk.searchText.length}`);
+  }
+  const ranked = rankEvidence("webhook", { corpusHash: "boundary-word", documents: [doc] });
+  assert.ok(ranked.some((item) => item.excerpt.includes("webhook")));
+  for (const item of ranked) {
+    assert.ok(item.excerpt.length <= 3600, `evidence excerpt length ${item.excerpt.length}`);
+    assert.equal(item.startLine, 1);
+    assert.equal(item.endLine, 1);
+  }
+});
+
+test("disjoint fragments of one long line both stay selectable", () => {
+  const line = `alpha ${"x ".repeat(4000)}bravo`;
+  const doc = {
+    source: {
+      id: "span-note",
+      repository: "dinkuskit/payments",
+      layer: "dinkuskit",
+      status: "active",
+      path: "docs/span-note.md",
+      provenance: `https://github.com/dinkuskit/payments/blob/${"0".repeat(40)}/docs/span-note.md`
+    },
+    lines: [line]
+  };
+  const chunks = chunkDocument(doc);
+  assert.ok(chunks.some((chunk) => chunk.searchText.includes("alpha")));
+  assert.ok(chunks.some((chunk) => chunk.searchText.includes("bravo")));
+  for (const chunk of chunks) {
+    assert.ok(chunk.excerpt.length <= 1500, `chunk excerpt length ${chunk.excerpt.length}`);
+  }
+  const ranked = rankEvidence("alpha bravo", { corpusHash: "disjoint-fragments", documents: [doc] }, 8);
+  const alphaHit = ranked.find((item) => item.excerpt.includes("alpha"));
+  const bravoHit = ranked.find((item) => item.excerpt.includes("bravo"));
+  assert.ok(alphaHit, "expected the alpha fragment");
+  assert.ok(bravoHit, "expected the bravo fragment");
+  assert.notEqual(alphaHit, bravoHit);
+  for (const item of ranked) {
+    assert.ok(item.excerpt.length <= 3600, `evidence excerpt length ${item.excerpt.length}`);
+    assert.equal(item.startLine, 1);
+    assert.equal(item.endLine, 1);
+  }
+});
+
+test("a persisted chunk cache without character offsets still answers", async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "dinkus-guide-legacy-index-"));
+  try {
+    const cachePath = path.join(directory, "index-cache.json");
+    const legacyCache = {
+      version: 1,
+      chunks: [
+        { key: "short-note:1-1", startLine: 1, endLine: 1, vector: [0, 1] },
+        { key: "long-note:1-1", startLine: 1, endLine: 1, vector: [1, 0] }
+      ]
+    };
+    await writeFile(cachePath, JSON.stringify(legacyCache));
+    const loaded = JSON.parse(await readFile(cachePath, "utf8"));
+    assert.equal(loaded.chunks.length, 2);
+    for (const row of loaded.chunks) {
+      assert.equal(Object.hasOwn(row, "charStart"), false);
+      assert.equal(Object.hasOwn(row, "charEnd"), false);
+    }
+    const commit = "0".repeat(40);
+    const sourceFor = (id) => ({
+      id,
+      repository: "dinkuskit/payments",
+      layer: "dinkuskit",
+      status: "active",
+      path: `docs/${id}.md`,
+      provenance: `https://github.com/dinkuskit/payments/blob/${commit}/docs/${id}.md`
+    });
+    const shortDoc = { source: sourceFor("short-note"), lines: ["Inventory tracks webhook delivery status."] };
+    const longDoc = { source: sourceFor("long-note"), lines: [`${"x ".repeat(749)}webhook`] };
+    const longChunks = chunkDocument(longDoc);
+    assert.ok(longChunks.length > 1);
+    for (const chunk of longChunks) {
+      assert.ok(chunk.excerpt.length <= 1500, `chunk excerpt length ${chunk.excerpt.length}`);
+    }
+    const corpus = {
+      corpusHash: "legacy-offset-free",
+      documents: [shortDoc, longDoc],
+      embeddings: {
+        corpusHash: "legacy-offset-free",
+        modelIdentity: "legacy-embed",
+        dimensions: 2,
+        vectors: new Map(loaded.chunks.map((row) => [row.key, Float64Array.from(row.vector)]))
+      }
+    };
+    const ranked = rankEvidence("webhook", corpus);
+    assert.ok(ranked.some((item) => item.sourceId === "short-note" && item.excerpt.includes("webhook")));
+    assert.ok(ranked.some((item) => item.sourceId === "long-note" && item.excerpt.includes("webhook")));
+    const retrieved = await retrieveEvidence("webhook", corpus, {
+      embedTransport: async () => ({ model: "legacy-embed", vectors: [[1, 0]] })
+    });
+    assert.ok(retrieved.some((item) => item.sourceId === "short-note" && item.excerpt.includes("webhook")));
+    assert.ok(retrieved.some((item) => item.sourceId === "long-note" && item.excerpt.includes("webhook")));
+    for (const item of retrieved) {
+      assert.ok(item.excerpt.length <= 3600, `evidence excerpt length ${item.excerpt.length}`);
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true });
   }
 });

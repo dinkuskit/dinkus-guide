@@ -278,3 +278,49 @@ test("invalid startup bounds and missing service credential fail closed", async 
   await assert.rejects(createAskService({ token, manifest, limits: { queueSize: -1 } }));
   await assert.rejects(createAskService({ token, manifest, limits: { durationMs: 90001 } }));
 });
+
+test("body EOF after a timeout response does not admit the request", async (t) => {
+  let calls = 0;
+  const f = await fixture(t, {
+    limits: { durationMs: 80, concurrency: 1, queueSize: 0 },
+    runQuestion: async (q) => { calls += 1; return answer(q); }
+  });
+  const seen = await new Promise((resolve, reject) => {
+    const req = request(`${f.url}/ask`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+        "transfer-encoding": "chunked"
+      }
+    }, (res) => {
+      const chunks = [];
+      res.on("data", (chunk) => chunks.push(chunk));
+      res.on("end", () => resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString("utf8") }));
+    });
+    req.on("error", reject);
+    req.write(JSON.stringify({ question: "late eof" }));
+    setTimeout(() => req.end(), 160);
+  });
+  assert.equal(seen.status, 504);
+  assert.equal(seen.body, JSON.stringify({ error: "timeout" }));
+  await delay(40);
+  assert.equal(calls, 0);
+});
+
+test("a success that lands after the deadline cannot replace the timeout", async (t) => {
+  const f = await fixture(t, {
+    limits: { durationMs: 50, concurrency: 1, queueSize: 0 },
+    runQuestion: async (q) => {
+      if (q === "late success") {
+        const until = Date.now() + 90;
+        while (Date.now() < until) {}
+      }
+      return answer(q);
+    }
+  });
+  const response = await f.ask({ question: "late success" });
+  assert.equal(response.status, 504);
+  assert.deepEqual(await response.json(), { error: "timeout" });
+  assert.equal((await f.ask({ question: "after" })).status, 200);
+});

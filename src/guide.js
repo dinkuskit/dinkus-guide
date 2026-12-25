@@ -10,6 +10,8 @@ const RRF_K = 60;
 const SHORT_TECH_TOKENS = new Set(["d1", "r2", "s3", "kv", "pb", "ui", "ci", "ai", "db", "id", "js", "ts"]);
 const BRAND_TERMS = new Set(["dinkuskit", "emdash"]);
 const CANONICAL_INSUFFICIENT_ANSWER = "The pinned public corpus does not contain enough evidence to answer this question.";
+const ANSWER_STRING_PATTERN = "^[A-Za-z0-9`'(\\[]+[^\"\\r\\n]*[.!?]$";
+const answerStringPattern = new RegExp(ANSWER_STRING_PATTERN);
 const STOP = new Set(
   "a an and are as at be by can do documented example explain for from give how i if in is it me my no of on or please relate relates set setting so tell that the their them they this to treat up us we what when where which who why with you".split(" ")
 );
@@ -155,7 +157,61 @@ function splitSectionBlocks(lines, sectionStart, sectionEnd) {
   return blocks;
 }
 
-function sliceLineRange(lines, startIdx, endIdx) {
+function isSearchTokenChar(char) {
+  return /^[\p{L}\p{N}]$/u.test(char);
+}
+
+// A long line is still one citation line. Cut it inside the chunk budget on a
+// token boundary and start the next slice on that token so the word stays whole.
+// When this slice already begins inside a token that still fits, overlap back to
+// the token start. A token longer than the budget is cut on the budget.
+function splitLongLine(line) {
+  const pieces = [];
+  let offset = 0;
+  while (offset < line.length) {
+    const budgetEnd = Math.min(line.length, offset + MAX_CHUNK_CHARS);
+    if (budgetEnd >= line.length) {
+      if (line.slice(offset).trim()) pieces.push([offset, line.length]);
+      break;
+    }
+    let charEnd = budgetEnd;
+    let next = budgetEnd;
+    if (isSearchTokenChar(line[charEnd - 1]) && isSearchTokenChar(line[charEnd])) {
+      let tokenStart = charEnd;
+      while (tokenStart > 0 && isSearchTokenChar(line[tokenStart - 1])) tokenStart -= 1;
+      let tokenEnd = charEnd;
+      while (tokenEnd < line.length && isSearchTokenChar(line[tokenEnd])) tokenEnd += 1;
+      if (tokenEnd - tokenStart <= MAX_CHUNK_CHARS && tokenStart < offset) {
+        offset = tokenStart;
+        continue;
+      }
+      if (tokenStart > offset) {
+        let trimmed = tokenStart;
+        while (trimmed > offset && /\s/.test(line[trimmed - 1])) trimmed -= 1;
+        charEnd = trimmed > offset ? trimmed : tokenStart;
+        next = tokenStart;
+      }
+    }
+    if (charEnd <= offset || charEnd - offset > MAX_CHUNK_CHARS) charEnd = budgetEnd;
+    if (next <= offset) next = charEnd;
+    if (line.slice(offset, charEnd).trim()) pieces.push([offset, charEnd]);
+    if (next <= offset) break;
+    offset = next;
+  }
+  return pieces;
+}
+
+function pushSpan(spans, lines, start, end, splitLongLines) {
+  if (splitLongLines && start === end && lines[start].length > MAX_CHUNK_CHARS) {
+    for (const [charStart, charEnd] of splitLongLine(lines[start])) {
+      spans.push([start, end, charStart, charEnd]);
+    }
+    return;
+  }
+  spans.push([start, end]);
+}
+
+function sliceLineRange(lines, startIdx, endIdx, splitLongLines) {
   let s = startIdx;
   let e = endIdx;
   while (s < e && !lines[s].trim()) s += 1;
@@ -168,7 +224,7 @@ function sliceLineRange(lines, startIdx, endIdx) {
     if (idx > curStart && curLen + lineLen > MAX_CHUNK_CHARS) {
       let flushEnd = idx - 1;
       while (flushEnd > curStart && !lines[flushEnd].trim()) flushEnd -= 1;
-      spans.push([curStart, flushEnd]);
+      pushSpan(spans, lines, curStart, flushEnd, splitLongLines);
       curStart = idx;
       while (curStart < e && !lines[curStart].trim()) curStart += 1;
       idx = curStart;
@@ -180,12 +236,13 @@ function sliceLineRange(lines, startIdx, endIdx) {
   if (curStart <= e) {
     let flushEnd = e;
     while (flushEnd > curStart && !lines[flushEnd].trim()) flushEnd -= 1;
-    spans.push([curStart, flushEnd]);
+    pushSpan(spans, lines, curStart, flushEnd, splitLongLines);
   }
   return spans;
 }
 
-export function chunkDocument(doc) {
+export function chunkDocument(doc, options) {
+  const splitLongLines = options?.splitLongLines !== false;
   const { source, lines } = doc;
   if (!lines.length) return [];
   const status = source.status === "retired" ? "retired" : "active";
@@ -280,24 +337,32 @@ export function chunkDocument(doc) {
       if (isHeadingOnly(groupStart, groupEnd) || candidateLen <= MAX_CHUNK_CHARS) {
         groupEnd = blocks[b].end;
       } else {
-        rawSpans.push(...sliceLineRange(lines, groupStart, groupEnd));
+        rawSpans.push(...sliceLineRange(lines, groupStart, groupEnd, splitLongLines));
         groupStart = blocks[b].start;
         groupEnd = blocks[b].end;
       }
     }
-    rawSpans.push(...sliceLineRange(lines, groupStart, groupEnd));
+    rawSpans.push(...sliceLineRange(lines, groupStart, groupEnd, splitLongLines));
 
     const headingText = [section.breadcrumb.join(" > "), frontmatterMeta].filter(Boolean).join(" — ");
-    for (const [startIdx, endIdx] of rawSpans) {
+    for (const span of rawSpans) {
+      const startIdx = span[0];
+      const endIdx = span[1];
+      const charStart = span.length > 2 ? span[2] : null;
+      const charEnd = span.length > 3 ? span[3] : null;
       const startLine = startIdx + 1;
       const endLine = endIdx + 1;
-      const rawExcerpt = lines.slice(startIdx, endIdx + 1).join("\n");
+      const rawExcerpt = charStart == null
+        ? lines.slice(startIdx, endIdx + 1).join("\n")
+        : lines[startIdx].slice(charStart, charEnd);
       const searchText = cleanIndexText(rawExcerpt);
       if (!searchText) continue;
       const excerpt = status === "retired" && !rawExcerpt.startsWith("[STATUS: RETIRED]")
         ? `[STATUS: RETIRED]\n${rawExcerpt}`
         : rawExcerpt;
-      const key = `${source.id}:${startLine}-${endLine}`;
+      const key = charStart == null
+        ? `${source.id}:${startLine}-${endLine}`
+        : `${source.id}:${startLine}-${endLine}:${charStart}-${charEnd}`;
       const statusTag = status === "retired" ? "[STATUS: RETIRED] " : "";
       const embedText = `${statusTag}${repository || source.id} | ${headingText || docTitle}\n${searchText}`.slice(0, 2400);
       chunks.push({
@@ -308,6 +373,8 @@ export function chunkDocument(doc) {
         status,
         startLine,
         endLine,
+        charStart,
+        charEnd,
         isEntrypoint,
         title: docTitle,
         headings: `${statusTag}${headingText}`,
@@ -324,6 +391,13 @@ export function chunkDocument(doc) {
 
 export function chunkCorpus(corpus) {
   return corpus.documents.flatMap((doc) => chunkDocument(doc));
+}
+
+// Pre-split chunking: one vector key per line span, including a long line that
+// now becomes several character-offset fragments. Used only to recognize an
+// embeddings cache written before that split.
+export function legacyChunkCorpus(corpus) {
+  return corpus.documents.flatMap((doc) => chunkDocument(doc, { splitLongLines: false }));
 }
 
 const indexCache = new WeakMap();
@@ -416,15 +490,55 @@ function buildTermRowMap(termRowStmt, terms) {
   return map;
 }
 
-function buildEvidenceWindow(doc, status, startLine, endLine) {
-  const rawExcerpt = doc.lines.slice(startLine - 1, endLine).join("\n");
-  const excerpt = status === "retired" && !rawExcerpt.startsWith("[STATUS: RETIRED]")
-    ? `[STATUS: RETIRED]\n${rawExcerpt}`
-    : rawExcerpt;
+function excerptBody(excerpt) {
+  const prefix = "[STATUS: RETIRED]\n";
+  return excerpt?.startsWith(prefix) ? excerpt.slice(prefix.length) : (excerpt ?? "");
+}
+
+function boundExcerpt(rawExcerpt, status, maxChars, seedChunk, startLine, endLine) {
+  let body = rawExcerpt;
+  if (body.length > maxChars) {
+    const seedBody = seedChunk && seedChunk.startLine === startLine && seedChunk.endLine === endLine
+      ? excerptBody(seedChunk.excerpt)
+      : "";
+    body = seedBody && seedBody.length <= maxChars ? seedBody : body.slice(0, maxChars);
+  }
+  return status === "retired" && !body.startsWith("[STATUS: RETIRED]")
+    ? `[STATUS: RETIRED]\n${body}`
+    : body;
+}
+
+function rangesOverlap(aStart, aEnd, aCharStart, aCharEnd, bStart, bEnd, bCharStart, bCharEnd) {
+  if (aStart > bEnd || bStart > aEnd) return false;
+  if (aCharStart == null || aCharEnd == null || bCharStart == null || bCharEnd == null) return true;
+  if (aStart !== aEnd || bStart !== bEnd || aStart !== bStart) return true;
+  return aCharStart < bCharEnd && bCharStart < aCharEnd;
+}
+
+function expandedCharSpan(list, left, right) {
+  const first = list[left].chunk;
+  const last = list[right].chunk;
+  if (first.charStart == null || last.charEnd == null) return null;
+  if (first.startLine !== first.endLine || first.startLine !== last.startLine || first.endLine !== last.endLine) return null;
+  for (let index = left; index <= right; index += 1) {
+    const chunk = list[index].chunk;
+    if (chunk.charStart == null || chunk.charEnd == null) return null;
+    if (chunk.startLine !== first.startLine || chunk.endLine !== first.startLine) return null;
+  }
+  return [first.charStart, last.charEnd];
+}
+
+function buildEvidenceWindow(doc, status, startLine, endLine, maxChars = Infinity, seedChunk = null, charStart = null, charEnd = null) {
+  const singleLineFragment = charStart != null && charEnd != null && startLine === endLine;
+  const rawExcerpt = singleLineFragment
+    ? doc.lines[startLine - 1].slice(charStart, charEnd)
+    : doc.lines.slice(startLine - 1, endLine).join("\n");
   return {
     startLine,
     endLine,
-    excerpt,
+    charStart: singleLineFragment ? charStart : null,
+    charEnd: singleLineFragment ? charEnd : null,
+    excerpt: boundExcerpt(rawExcerpt, status, maxChars, singleLineFragment ? null : seedChunk, startLine, endLine),
     url: citationFor(doc.source, startLine, endLine).url
   };
 }
@@ -445,14 +559,30 @@ function expandChunkWindow(seedItem, maxWindowChars, {
       ...seedItem,
       startLine: chunk.startLine,
       endLine: chunk.endLine,
-      excerpt: chunk.excerpt,
+      charStart: chunk.charStart ?? null,
+      charEnd: chunk.charEnd ?? null,
+      excerpt: boundExcerpt(excerptBody(chunk.excerpt), chunk.status, maxWindowChars, chunk, chunk.startLine, chunk.endLine),
       url: chunk.url,
       coveredRows: new Set([rowIndex])
     };
   }
 
-  const overlapsBlocked = (s, e) => blockedSpans.some(([bs, be]) => s <= be && bs <= e);
+  const overlapsBlocked = (l, r) => {
+    const chars = expandedCharSpan(list, l, r);
+    return blockedSpans.some((span) => rangesOverlap(
+      list[l].chunk.startLine,
+      list[r].chunk.endLine,
+      chars?.[0] ?? null,
+      chars?.[1] ?? null,
+      span[0],
+      span[1],
+      span.length > 3 ? span[2] : null,
+      span.length > 3 ? span[3] : null
+    ));
+  };
   const spanLen = (l, r) => {
+    const chars = expandedCharSpan(list, l, r);
+    if (chars) return chars[1] - chars[0];
     const s = list[l].chunk.startLine;
     const e = list[r].chunk.endLine;
     return doc.lines.slice(s - 1, e).join("\n").length;
@@ -465,10 +595,10 @@ function expandChunkWindow(seedItem, maxWindowChars, {
   for (;;) {
     const currentLen = spanLen(left, right);
     const canLeft = left > 0 &&
-      !overlapsBlocked(list[left - 1].chunk.startLine, list[right].chunk.endLine) &&
+      !overlapsBlocked(left - 1, right) &&
       spanLen(left - 1, right) <= maxWindowChars;
     const canRight = right + 1 < list.length &&
-      !overlapsBlocked(list[left].chunk.startLine, list[right + 1].chunk.endLine) &&
+      !overlapsBlocked(left, right + 1) &&
       spanLen(left, right + 1) <= maxWindowChars;
     if (!canLeft && !canRight) break;
 
@@ -509,16 +639,40 @@ function expandChunkWindow(seedItem, maxWindowChars, {
 
   const startLine = list[left].chunk.startLine;
   const endLine = list[right].chunk.endLine;
+  const chars = expandedCharSpan(list, left, right);
   const coveredRows = new Set();
   for (let idx = left; idx <= right; idx += 1) coveredRows.add(list[idx].rowIndex);
   return {
     ...seedItem,
-    ...buildEvidenceWindow(doc, chunk.status, startLine, endLine),
+    ...buildEvidenceWindow(
+      doc,
+      chunk.status,
+      startLine,
+      endLine,
+      maxWindowChars,
+      left === right ? chunk : null,
+      chars?.[0] ?? null,
+      chars?.[1] ?? null
+    ),
     coveredRows
   };
 }
 
-function coalesceAdjacentWindows(windows, docBySourceId) {
+function includeIndexedRows(target, sourceChunks) {
+  const list = sourceChunks?.get(target.chunk.sourceId) ?? [];
+  const body = excerptBody(target.excerpt);
+  for (const entry of list) {
+    const chunk = entry.chunk;
+    if (chunk.startLine < target.startLine || chunk.endLine > target.endLine) continue;
+    if (chunk.charStart != null) {
+      const slice = excerptBody(chunk.excerpt);
+      if (!slice || !body.includes(slice)) continue;
+    }
+    target.coveredRows.add(entry.rowIndex);
+  }
+}
+
+function coalesceAdjacentWindows(windows, docBySourceId, sourceChunks) {
   const result = [];
   for (const win of windows) {
     const existingIdx = result.findIndex((other) => {
@@ -539,11 +693,14 @@ function coalesceAdjacentWindows(windows, docBySourceId) {
       const merged = buildEvidenceWindow(doc, target.chunk.status, minStart, maxEnd);
       target.startLine = merged.startLine;
       target.endLine = merged.endLine;
+      target.charStart = merged.charStart;
+      target.charEnd = merged.charEnd;
       target.excerpt = merged.excerpt;
       target.url = merged.url;
       target.score = Math.max(target.score, win.score);
       target.cosine = Math.max(target.cosine ?? 0, win.cosine ?? 0);
       for (const row of win.coveredRows) target.coveredRows.add(row);
+      includeIndexedRows(target, sourceChunks);
     } else {
       result.push(win);
     }
@@ -574,8 +731,16 @@ function selectDiverseChunks(candidates, limit, termRows, searchTerms, hybridAct
     const { chunk, rowIndex } = candidate;
     const overlapping = nonOverlapping.find((other) =>
       other.chunk.sourceId === chunk.sourceId &&
-      chunk.startLine <= other.chunk.endLine &&
-      other.chunk.startLine <= chunk.endLine
+      rangesOverlap(
+        chunk.startLine,
+        chunk.endLine,
+        chunk.charStart ?? null,
+        chunk.charEnd ?? null,
+        other.chunk.startLine,
+        other.chunk.endLine,
+        other.chunk.charStart ?? null,
+        other.chunk.charEnd ?? null
+      )
     );
     if (overlapping) {
       const candidateTerms = termsForRow(rowIndex);
@@ -609,11 +774,20 @@ function selectDiverseChunks(candidates, limit, termRows, searchTerms, hybridAct
   const termsBySource = new Map();
   const countBy = (predicate) => selected.filter(predicate).length;
 
+  const rememberSpan = (win) => {
+    const sid = win.chunk.sourceId;
+    if (!spansBySource.has(sid)) spansBySource.set(sid, []);
+    spansBySource.get(sid).push([
+      win.startLine,
+      win.endLine,
+      win.charStart ?? null,
+      win.charEnd ?? null
+    ]);
+  };
   const registerWindow = (win) => {
     const sid = win.chunk.sourceId;
     if (!sourceRankMap.has(sid)) sourceRankMap.set(sid, sourceRankMap.size);
-    if (!spansBySource.has(sid)) spansBySource.set(sid, []);
-    spansBySource.get(sid).push([win.startLine, win.endLine]);
+    rememberSpan(win);
     if (!termsBySource.has(sid)) termsBySource.set(sid, new Set());
     const tset = termsBySource.get(sid);
     for (const r of win.coveredRows) {
@@ -646,28 +820,39 @@ function selectDiverseChunks(candidates, limit, termRows, searchTerms, hybridAct
   const isAlreadyCovered = (item) => {
     const spans = spansBySource.get(item.chunk.sourceId);
     if (!spans) return false;
-    return spans.some(([s, e]) => item.chunk.startLine <= e && s <= item.chunk.endLine);
+    return spans.some((span) => rangesOverlap(
+      item.chunk.startLine,
+      item.chunk.endLine,
+      item.chunk.charStart ?? null,
+      item.chunk.charEnd ?? null,
+      span[0],
+      span[1],
+      span.length > 3 ? span[2] : null,
+      span.length > 3 ? span[3] : null
+    ));
   };
-  const remainingNonEmdash = nonOverlapping.filter(
-    (item) => !isAlreadyCovered(item) && item.chunk.layer !== "emdash" &&
-              (spansBySource.get(item.chunk.sourceId)?.length ?? 0) < 3
-  ).length;
-  const maxEmdashPass2 = mixedLayers && remainingNonEmdash > 0
-    ? Math.max(maxEmdashPass1, limit - Math.min(Math.ceil(limit / 2), countBy((s) => s.chunk.layer !== "emdash") + remainingNonEmdash))
-    : limit;
+  const emdashCap = () => {
+    const uncoveredNonEmdash = nonOverlapping.filter((item) =>
+      !isAlreadyCovered(item) && item.chunk.layer !== "emdash" &&
+      (spansBySource.get(item.chunk.sourceId)?.length ?? 0) < 3
+    ).length;
+    if (!(mixedLayers && uncoveredNonEmdash > 0)) return limit;
+    const nonEmdashSelected = countBy((item) => item.chunk.layer !== "emdash");
+    return Math.max(
+      maxEmdashPass1,
+      limit - Math.min(Math.ceil(limit / 2), nonEmdashSelected + uncoveredNonEmdash)
+    );
+  };
 
   for (;;) {
-    const coalescedNow = coalesceAdjacentWindows(selected, docBySourceId);
+    const coalescedNow = coalesceAdjacentWindows(selected, docBySourceId, sourceChunks);
     selected.length = 0;
     selected.push(...coalescedNow);
     spansBySource.clear();
-    for (const win of selected) {
-      const sid = win.chunk.sourceId;
-      if (!spansBySource.has(sid)) spansBySource.set(sid, []);
-      spansBySource.get(sid).push([win.startLine, win.endLine]);
-    }
+    for (const win of selected) rememberSpan(win);
     if (selected.length >= limit) break;
 
+    const emdashLimit = emdashCap();
     let bestCandidate = null;
     let bestExpanded = null;
     let bestPriority = -Infinity;
@@ -676,8 +861,17 @@ function selectDiverseChunks(candidates, limit, termRows, searchTerms, hybridAct
       const { chunk } = item;
       const existingSpans = spansBySource.get(chunk.sourceId) ?? [];
       if (existingSpans.length >= 3) continue;
-      if (existingSpans.some(([s, e]) => chunk.startLine <= e && s <= chunk.endLine)) continue;
-      if (chunk.layer === "emdash" && countBy((s) => s.chunk.layer === "emdash") >= maxEmdashPass2) continue;
+      if (existingSpans.some((span) => rangesOverlap(
+        chunk.startLine,
+        chunk.endLine,
+        chunk.charStart ?? null,
+        chunk.charEnd ?? null,
+        span[0],
+        span[1],
+        span.length > 3 ? span[2] : null,
+        span.length > 3 ? span[3] : null
+      ))) continue;
+      if (chunk.layer === "emdash" && countBy((s) => s.chunk.layer === "emdash") >= emdashLimit) continue;
 
       const sRank = sourceRankMap.get(chunk.sourceId);
       let priority = item.score;
@@ -722,7 +916,7 @@ function selectDiverseChunks(candidates, limit, termRows, searchTerms, hybridAct
     registerWindow(finalExpanded);
   }
 
-  return coalesceAdjacentWindows(selected, docBySourceId).slice(0, limit);
+  return coalesceAdjacentWindows(selected, docBySourceId, sourceChunks).slice(0, limit);
 }
 
 export function rankEvidence(question, corpus, limit = 12, { queryVector, chunkVectors } = {}) {
@@ -749,7 +943,10 @@ export function rankEvidence(question, corpus, limit = 12, { queryVector, chunkV
 
   const vectorRank = new Map();
   let maxCosine = 0;
-  const resolvedVectors = chunkVectors ?? corpus.embeddings?.vectors ?? null;
+  const resolvedVectors = chunkVectors
+    ?? (corpus.embeddings?.vectors instanceof Map
+      ? (alignChunkVectors(corpus.embeddings.vectors, chunks) ?? corpus.embeddings.vectors)
+      : (corpus.embeddings?.vectors ?? null));
   if (queryVector && resolvedVectors) {
     const scoredVectors = [];
     for (let idx = 0; idx < chunks.length; idx += 1) {
@@ -841,7 +1038,8 @@ export async function retrieveEvidence(question, corpus, { limit = 12, embedTran
     throw Object.assign(new Error("corpus embeddings cache is missing; run corpus sync with embedding configuration"), { code: 3 });
   }
   const { chunks } = getOrBuildIndex(corpus);
-  if (corpus.embeddings.vectors.size !== chunks.length || chunks.some((chunk) => !corpus.embeddings.vectors.has(chunk.key))) {
+  const alignedVectors = alignChunkVectors(corpus.embeddings.vectors, chunks);
+  if (!alignedVectors) {
     throw Object.assign(new Error("corpus embeddings cache is out of date for current chunking; run corpus sync with embedding configuration"), { code: 3 });
   }
   const response = await embedTransport({ inputs: [question] });
@@ -857,8 +1055,39 @@ export async function retrieveEvidence(question, corpus, { limit = 12, embedTran
   }
   return rankEvidence(question, corpus, limit, {
     queryVector: Float64Array.from(response.vectors[0]),
-    chunkVectors: corpus.embeddings.vectors
+    chunkVectors: alignedVectors
   });
+}
+
+function legacyChunkKey(chunk) {
+  return `${chunk.sourceId}:${chunk.startLine}-${chunk.endLine}`;
+}
+
+// Older caches identify a line span without character-offset fragment fields.
+// Fan those rows out onto the current fragments instead of dropping the chunks.
+export function alignChunkVectors(vectors, chunks) {
+  if (!(vectors instanceof Map) || vectors.size === 0 || !chunks.length) return null;
+  if (vectors.size === chunks.length && chunks.every((chunk) => vectors.has(chunk.key))) return vectors;
+  const aligned = new Map();
+  const used = new Set();
+  for (const chunk of chunks) {
+    if (vectors.has(chunk.key)) {
+      aligned.set(chunk.key, vectors.get(chunk.key));
+      used.add(chunk.key);
+      continue;
+    }
+    const legacyKey = legacyChunkKey(chunk);
+    if (chunk.charStart != null && legacyKey !== chunk.key && vectors.has(legacyKey)) {
+      aligned.set(chunk.key, vectors.get(legacyKey));
+      used.add(legacyKey);
+      continue;
+    }
+    return null;
+  }
+  for (const key of vectors.keys()) {
+    if (!used.has(key)) return null;
+  }
+  return aligned;
 }
 
 function insufficient(answer) {
@@ -968,7 +1197,7 @@ export function buildGuideResponseFormat(evidence) {
   const answerSchema = {
     type: "string",
     minLength: 1,
-    pattern: "^[A-Za-z0-9`'(\\[]+[^\"\\r\\n]*[.!?]$"
+    pattern: ANSWER_STRING_PATTERN
   };
   return {
     type: "json_schema",
@@ -1055,9 +1284,10 @@ export async function answerQuestion(question, corpus, { mode = "extractive", li
   let parsed;
   try { parsed = JSON.parse(response.text); } catch { throw new Error("provider returned malformed JSON"); }
   const shapeKeys = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? Object.keys(parsed) : [];
+  const answerText = typeof parsed?.answer === "string" ? parsed.answer.trim() : "";
   if (shapeKeys.length !== 3 || !shapeKeys.every((key) => ["status", "answer", "citationIds"].includes(key)) ||
-      !["answered", "insufficient_evidence"].includes(parsed?.status) || typeof parsed?.answer !== "string" ||
-      !parsed.answer.trim() || !Array.isArray(parsed.citationIds)) throw new Error("provider returned an invalid answer shape");
+      !["answered", "insufficient_evidence"].includes(parsed?.status) ||
+      !answerStringPattern.test(answerText) || !Array.isArray(parsed.citationIds)) throw new Error("provider returned an invalid answer shape");
   const knownIds = new Set(modelEvidence.map(({ id }) => id));
   if (parsed.citationIds.some((id) => typeof id !== "string" || !knownIds.has(id))) {
     throw new Error("provider returned invalid citation IDs");
@@ -1075,7 +1305,7 @@ export async function answerQuestion(question, corpus, { mode = "extractive", li
   });
   const modelIdentity = typeof response.model === "string" && response.model.trim() ? response.model.trim() : null;
   return { mode, corpusHash: corpus.corpusHash, requestedModel: response.requestedModel ?? null, modelIdentity,
-    status: parsed.status, answer: parsed.answer.trim(), evidence, citations };
+    status: parsed.status, answer: answerText, evidence, citations };
 }
 
 function buildProviderEndpoint(baseUrl, routeSuffix, label) {
@@ -1091,6 +1321,20 @@ function buildProviderEndpoint(baseUrl, routeSuffix, label) {
     return { endpoint: base.toString(), loopback };
   } catch (error) {
     throw new Error(error.message.endsWith("base URL must be credential-free HTTPS (or loopback HTTP)") ? error.message : `invalid ${label} base URL`);
+  }
+}
+
+async function closeResponseBody(response) {
+  const body = response?.body;
+  if (!body) return;
+  try {
+    if (typeof body.cancel === "function") {
+      await body.cancel();
+      return;
+    }
+    if (typeof body.getReader === "function") await body.getReader().cancel();
+  } catch {
+    // Already consumed or already closed.
   }
 }
 
@@ -1154,7 +1398,10 @@ export function createOpenAICompatibleTransport({ fetchImpl = fetch, baseUrl, mo
         } catch { throw new Error("model provider request failed"); }
       }
     }
-    if (!response.ok) throw new Error(`model provider unavailable (HTTP ${response.status})`);
+    if (!response.ok) {
+      await closeResponseBody(response);
+      throw new Error(`model provider unavailable (HTTP ${response.status})`);
+    }
     const raw = await readBoundedResponseText(response, maxResponseBytes, "model");
     let body;
     try { body = JSON.parse(raw); } catch { throw new Error("model provider returned invalid JSON"); }
@@ -1209,7 +1456,10 @@ export function createOpenAICompatibleEmbedTransport({ fetchImpl = fetch, baseUr
         body: JSON.stringify({ model, input: inputs })
       });
     } catch { throw new Error("embedding provider request failed"); }
-    if (!response.ok) throw new Error(`embedding provider unavailable (HTTP ${response.status})`);
+    if (!response.ok) {
+      await closeResponseBody(response);
+      throw new Error(`embedding provider unavailable (HTTP ${response.status})`);
+    }
     const raw = await readBoundedResponseText(response, maxResponseBytes, "embedding");
     let body;
     try { body = JSON.parse(raw); } catch { throw new Error("embedding provider returned invalid JSON"); }

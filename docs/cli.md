@@ -28,16 +28,20 @@ loopback HTTP) and writes `.cache/dinkus-guide/embeddings.json` bound to the
 exact `corpusHash` and returned `modelIdentity`. Running `corpus sync` without
 `DINKUS_GUIDE_EMBED_BASE_URL` discards any existing `embeddings.json` so an
 operator can always recover from a stale or corrupt embedding cache into offline
-`BM25` mode. `verify` checks all source hashes and any cached embeddings against
-current chunk spans (requiring a current embeddings cache when
-`DINKUS_GUIDE_EMBED_BASE_URL` is set). `ask` never writes to disk.
+`BM25` mode. `verify` checks all source hashes and any cached embeddings.
+Current chunk keys must match, or the cache keys and `chunkSetHash` must match
+the pre-split line chunks of that same verified corpus. In that second case
+each stored line vector is reused for the fragments of its line. Tampered,
+corrupt, and other-corpus caches are rejected. When
+`DINKUS_GUIDE_EMBED_BASE_URL` is set, `verify` requires an accepted embeddings
+cache. `ask` never writes to disk.
 
 When `DINKUS_GUIDE_EMBED_BASE_URL` is unset, `ask` runs pure offline `FTS5`
 `BM25` retrieval with zero network requests in `extractive` mode. When
 `DINKUS_GUIDE_EMBED_BASE_URL` is set during `ask`, `ask` embeds the query and
 fuses `FTS5` `BM25` with cached chunk vectors via Reciprocal Rank Fusion
-(`RRF`), failing closed if the embeddings cache is missing, out of date for
-current chunk spans, or mismatched in dimensions or `modelIdentity`.
+(`RRF`), failing closed if the embeddings cache is missing, not accepted for
+this corpus, or mismatched in dimensions or `modelIdentity`.
 
 Extractive answers return ranked passages with immutable GitHub line citations,
 or `insufficient_evidence` when the corpus does not support an answer. Model

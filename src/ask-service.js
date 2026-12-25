@@ -142,7 +142,11 @@ export async function createAskService({ token, manifest, corpus, env, fetchImpl
   const queue = [];
   const server = createServer(async (req, res) => {
     const controller = new AbortController();
-    let deadline;
+    let deadlineTimer = null;
+    let deadlineToken = null;
+    let dueAt = Number.POSITIVE_INFINITY;
+    const deadlineDue = () => res.writableEnded || controller.signal.aborted || Date.now() >= dueAt ||
+      (deadlineToken === null && dueAt < Number.POSITIVE_INFINITY);
     const reply = (status, data) => {
       if (res.destroyed || res.writableEnded) return;
       res.writeHead(status, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store",
@@ -161,14 +165,24 @@ export async function createAskService({ token, manifest, corpus, env, fetchImpl
         reply(400, { error: "invalid_request" }); return;
       }
       if (Number(req.headers["content-length"]) > limits.bodyBytes) { reply(413, { error: "too_large" }); req.resume(); return; }
-      deadline = setTimeout(() => { controller.abort(); reply(504, { error: "timeout" }); req.resume(); }, limits.durationMs);
+      dueAt = Date.now() + limits.durationMs;
+      deadlineToken = Object.create(null);
+      deadlineTimer = setTimeout(() => {
+        if (deadlineToken === null) return;
+        deadlineToken = null;
+        controller.abort();
+        reply(504, { error: "timeout" });
+        req.resume();
+      }, limits.durationMs);
       let bytes = 0, parts = [];
       for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+        if (controller.signal.aborted || res.writableEnded) return;
         bytes += chunk.length;
-        if (controller.signal.aborted) return;
         if (bytes > limits.bodyBytes) { reply(413, { error: "too_large" }); req.resume(); return; }
         parts.push(chunk);
       }
+      // EOF can arrive after the timeout response. Never admit that request.
+      if (controller.signal.aborted || res.writableEnded) return;
       let input;
       try { input = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(parts))); }
       catch { reply(400, { error: "invalid_request" }); return; }
@@ -213,10 +227,24 @@ export async function createAskService({ token, manifest, corpus, env, fetchImpl
         if (next) next.wake();
         else active -= 1;
       });
-      try { reply(200, normalizeAnswer(await released, manifest, limits.responseBytes)); }
-      catch (error) { reply(error?.publicCode === "timeout" ? 504 : 503, { error: error?.publicCode === "timeout" ? "timeout" : "unavailable" }); }
+      try {
+        const finished = await released;
+        if (deadlineDue()) { reply(504, { error: "timeout" }); return; }
+        reply(200, normalizeAnswer(finished, manifest, limits.responseBytes));
+      } catch (error) {
+        const timedOut = deadlineDue() || error?.publicCode === "timeout";
+        reply(timedOut ? 504 : 503, { error: timedOut ? "timeout" : "unavailable" });
+      }
     } catch { reply(503, { error: "unavailable" }); }
-    finally { clearTimeout(deadline); req.removeListener("aborted", cancel); res.removeListener("close", cancel); }
+    finally {
+      // A late success must not clear a deadline that is already due.
+      if (deadlineToken !== null && Date.now() < dueAt) {
+        clearTimeout(deadlineTimer);
+        deadlineToken = null;
+      }
+      req.removeListener("aborted", cancel);
+      res.removeListener("close", cancel);
+    }
   });
   server.requestTimeout = limits.durationMs;
   server.headersTimeout = Math.min(limits.durationMs, 10000);
